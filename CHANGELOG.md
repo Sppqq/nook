@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2-nightly.20261205
+
+- Show which Codex operation is in progress, such as reading files, searching, checking logs, or running tests. Show plan counts and short public updates when the CLI supplies them.
+- Give queued Telegram requests a clearer receipt with a button to stop the current task. The receipt clears when the queued request starts.
+
 ## 0.1.2-nightly.20261126
 
 - Switch between Codex 6.2 Sol and Astra directly from the Telegram quota screen. Navigating the menu keeps a single active message.

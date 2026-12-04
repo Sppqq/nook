@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import sys
 import time
@@ -558,25 +559,78 @@ def codex_env(run_id=None):
     return env
 
 
+PROGRESS_SENSITIVE = re.compile(
+    r"(?is)-----BEGIN [^\n-]+ PRIVATE KEY-----.*?(?:-----END [^\n-]+ PRIVATE KEY-----|\Z)"
+    r"|(?:password|passwd|secret|api[_-]?key|token|пароль|токен)\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)"
+    r"|(?:bearer|basic)\s+[A-Za-z0-9._+/=-]+"
+    r"|(?<=://)[^/@\s:]+:[^/@\s]+@"
+    r"|(?:/home/|/root/|/run/user/|/etc/|/tmp/|~/)[^\s]+"
+    r"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w]{8,}|\d{7,13}:[\w-]{15,})"
+)
+
+
 def describe_item(item, started):
-    t = item.get("type")
-    if t == "command_execution":
-        cmd = item.get("command", "")
-        cmd = re.sub(r"^/bin/(ba|z)?sh -l?c ", "", cmd).strip("'\"")
-        cmd = cmd.replace("\n", " ")[:90]
+    kind = item.get("type")
+    if kind == "command_execution":
+        command = item.get("command")
+        if not isinstance(command, str):
+            command = ""
+        command = re.sub(r"^/bin/(?:ba|z)?sh -l?c ", "", command).strip("'\"")
+        try:
+            args = shlex.split(command[:1000])
+        except ValueError:
+            args = []
+        tool = os.path.basename(args[0]) if args else ""
+        if (tool in ("pytest", "ruff", "shellcheck", "tsc", "mypy")
+                or (tool in ("python", "python3") and args[1:3] in
+                    (["-m", "unittest"], ["-m", "pytest"], ["-m", "py_compile"]))
+                or (tool in ("npm", "pnpm", "cargo", "go") and args[1:2] == ["test"])):
+            label = ui_text("Проверка", "Check")
+        else:
+            labels = {
+                "cat": ("Чтение файлов", "Reading files"),
+                "sed": ("Обработка текста", "Processing text"),
+                "head": ("Чтение файлов", "Reading files"),
+                "tail": ("Чтение файлов", "Reading files"),
+                "rg": ("Поиск по файлам", "Searching files"),
+                "grep": ("Поиск по файлам", "Searching files"),
+                "find": ("Поиск файлов", "Finding files"),
+                "ls": ("Просмотр списка файлов", "Listing files"),
+                "git": ("Операция Git", "Git operation"),
+                "journalctl": ("Просмотр журнала", "Checking logs"),
+                "curl": ("HTTP-запрос", "HTTP request"),
+                "ssh": ("Операция по SSH", "SSH operation"),
+            }
+            label = ui_text(*labels.get(tool, ("Выполнение команды", "Running a command")))
         if started:
-            return f"▸ {cmd}"
-        code = item.get("exit_code")
-        return f"{'✓' if code in (0, None) else '✗'} {cmd}"
-    if t == "file_change" and not started:
-        files = [os.path.basename(c.get("path", "?")) for c in item.get("changes", [])]
-        return "✎ " + ", ".join(files[:4])
-    if t == "web_search" and not started:
-        return "🔎 " + str(item.get("query", ""))[:80]
-    if t == "mcp_tool_call" and not started:
-        return f"🔧 {item.get('server', '')}.{item.get('tool', '')}"
-    if t == "agent_message" and not started:
-        return "💬 " + item.get("text", "").replace("\n", " ")[:120]
+            return f"▸ {label}"
+        return f"{'✓' if item.get('exit_code') in (0, None) else '✗'} {label}"
+    if kind == "file_change" and not started:
+        changes = item.get("changes")
+        if isinstance(changes, list) and changes:
+            count = len(changes)
+            return "✎ " + ui_text(f"Изменено файлов: {count}", f"Files changed: {count}")
+    if kind == "web_search":
+        return "🔎 " + (ui_text("Ищу в интернете", "Searching the web") if started else
+                        ui_text("Поиск в интернете завершён", "Web search finished"))
+    if kind == "mcp_tool_call":
+        return "🔧 " + (ui_text("Работает инструмент MCP", "MCP tool running") if started else
+                        ui_text("Инструмент MCP завершил работу", "MCP tool finished"))
+    if kind == "todo_list" and isinstance(item.get("items"), list):
+        items = item["items"]
+        if items:
+            done = sum(isinstance(entry, dict) and entry.get("completed") is True for entry in items)
+            return "☑ " + ui_text(f"Готово по плану: {done}/{len(items)}", f"Plan progress: {done}/{len(items)}")
+    if kind == "agent_message" and not started and item.get("phase") != "final_answer":
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            private = [CFG.get("bot_token"), *load_secrets().values()]
+            for secret in sorted({value for value in private if isinstance(value, str) and len(value) >= 4},
+                                 key=len, reverse=True):
+                text = text.replace(secret, "[скрыто]")
+            text = PROGRESS_SENSITIVE.sub("[скрыто]", text)
+            text = " ".join(text.split())
+            return "💬 " + (text[:220].rsplit(" ", 1)[0] + "…" if len(text) > 220 else text)
     return None
 
 
@@ -692,13 +746,13 @@ async def _run_codex(prompt, thread_id=None, images=(), on_step=None, run: Run =
                     continue
                 new_thread = reported
                 RUN_THREADS[run_id] = new_thread
-            elif et in ("item.started", "item.completed"):
+            elif et in ("item.started", "item.updated", "item.completed"):
                 item = ev.get("item")
                 if not isinstance(item, dict):
                     run.effects_possible = True
                     continue
                 kind = item.get("type")
-                if kind not in ("reasoning", "agent_message", "todo_list"):
+                if et == "item.updated" or kind not in ("reasoning", "agent_message", "todo_list"):
                     run.effects_possible = True
                 if not isinstance(kind, str):
                     continue
@@ -708,7 +762,7 @@ async def _run_codex(prompt, thread_id=None, images=(), on_step=None, run: Run =
                         run.effects_possible = True
                         continue
                     last_msg = text
-                if on_step:
+                if on_step and (et != "item.updated" or kind == "todo_list"):
                     line = describe_item(item, et == "item.started")
                     if line:
                         await on_step(line)
@@ -1516,18 +1570,24 @@ async def resume_loop():
         await asyncio.sleep(60)
 
 
-async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("busy") + " думаю",
+async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=None,
                    reply_to=None, show_progress=True, background=False, set_main=False,
                    header="", incident=None, task=None, resumed=False, report_success=False):
     """Выполнить задачу в очереди lane и отправить результат хозяину."""
     chat = STATE["owner_id"]
     if not chat:
         return
+    if title is None:
+        title = f"{E('busy')} {ui_text('Разбираю запрос', 'Reviewing your request')}"
     if lane.lock.locked() and not background:
         lane.waiting += 1
-        wait_mid = await send(chat, f"{E('jobs')} закончу текущее и возьмусь", reply_to=reply_to, silent=True,
-                              markup=kb((btn("Остановить текущее", "stop:p" if lane is user_lane else "stop:bg",
-                                             "stop", "danger"),)))
+        receipt = ui_text(
+            "Запрос припаркован в очереди.\n\nПодхвачу сам, когда дойдёт очередь.",
+            "Your request is parked in the queue.\n\nI'll pick it up when it's your turn.",
+        )
+        wait_mid = await send(chat, f"{E('jobs')} {receipt}", reply_to=reply_to, silent=True,
+                              markup=kb((btn(ui_text("Остановить текущую задачу", "Stop current task"),
+                                             "stop:p" if lane is user_lane else "stop:bg", "stop", "danger"),)))
     else:
         wait_mid = None
     async with lane.lock:
