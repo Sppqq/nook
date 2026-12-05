@@ -1238,7 +1238,6 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
         log.warning("Antigravity runner failed: %s", type(e).__name__)
         err = "Antigravity: не удалось выполнить запрос"
     finally:
-        run.proc = None
         RUN_THREADS.pop(run_id, None)
     return tid, final, err
 
