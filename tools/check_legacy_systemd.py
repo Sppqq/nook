@@ -76,7 +76,7 @@ if (version == '0.1.0' and mode == 'v010') or (not is_legacy and mode in ('upgra
             if isinstance(method, GetUpdates):
                 if self.sent_update:
                     # The fixture authorizes each step after checking that
-                    # migration and channel preview leave legacy mode intact.
+                    # migration sets a channel and preview leaves it intact.
                     go = home.parent / f'allow-channel-{self.channel_update}'
                     if (mode == 'v010' and not is_legacy and self.channel_update < 2 and go.is_file()):
                         data = ('mod:update_manager:choose-channel:alpha' if self.channel_update == 0
@@ -443,8 +443,11 @@ def check(base, version, mode, artifact):
         assert (home / 'memory/last-write').read_text() == version
         assert (backup / 'memory/last-write').read_text() == version
         assert migration._user_service(home) == unit
+        if mode in ('upgrade', 'v010'):
+            initial_channel = nook_update.channel_for_version(expected)
+            assert nook_update.update_settings(home)['channel'] == initial_channel
+            assert nook_update.update_settings(home)['auto_mode'] == 'off'
         if mode == 'v010':
-            assert nook_update.update_settings(home)['channel'] is None
             for step, mark, expected_text in (
                 (0, 'channel-preview', 'Alpha'), (1, 'channel-confirmed', 'Alpha'),
             ):
@@ -454,7 +457,7 @@ def check(base, version, mode, artifact):
                     'nook-fixture', str(marker))
                 assert expected_text in marker.read_text()
                 settings = nook_update.update_settings(home)
-                assert settings['channel'] == (None if step == 0 else 'alpha')
+                assert settings['channel'] == (initial_channel if step == 0 else 'alpha')
                 assert settings['auto_mode'] == 'off'
         print(f'v{version}: {mode} passed with {unit}', flush=True)
     except BaseException:
