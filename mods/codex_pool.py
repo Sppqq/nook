@@ -1,5 +1,6 @@
 """Пул Codex с выбором аккаунта, бюджетами и уведомлениями о сбросе."""
 import asyncio
+import re
 from datetime import datetime
 import time
 
@@ -25,6 +26,7 @@ def setup(m):
     pool.settings = m.state
     m.pool = pool
     tr = m.text
+    pending_budget = {}
 
     def strategy_name(key):
         key = key if isinstance(key, str) and key in STRATEGIES else "active"
@@ -127,24 +129,52 @@ def setup(m):
             return await ctx.toast(tr("Аккаунт пропал из списка.", "This account is no longer in the list."))
         rows = [[m.btn(f"{n}%", "cap", f"{ctx.arg},{n}") for n in group]
                 for group in ((0, 25, 50, 70), (80, 90, 95, 100))]
-        rows.append([m.btn(tr("Аккаунт", "Account"), "account", ctx.arg, icon="back")])
+        rows.append([m.btn(tr("Свой %", "Custom %"), "custom_budget", ctx.arg, icon="more"),
+                     m.btn(tr("Аккаунт", "Account"), "account", ctx.arg, icon="back")])
         await ctx.edit(tr("**Бюджет Codex**\nПотолок расхода для каждого окна. 0% исключает аккаунт. "
                           "Новый бюджет действует на следующие запуски.",
                           "**Codex budget**\nUsage cap for each quota window. 0% excludes the account. "
                           "The new budget applies to future runs."), rows)
+
+    def save_budget(ident, percent):
+        if not any(a.ident == ident for a in pool.accounts()):
+            return False
+        caps = m.state.get("caps")
+        if not isinstance(caps, dict):
+            caps = m.state["caps"] = {}
+        caps[ident] = percent
+        m.save()
+        return True
+
+    @m.callback("custom_budget")
+    async def custom_budget(ctx):
+        if not any(a.ident == ctx.arg for a in pool.accounts()):
+            return await ctx.toast(tr("Аккаунт пропал из списка.", "This account is no longer in the list."))
+        pending_budget[ctx.chat] = (ctx.arg, time.monotonic() + 300)
+        await ctx.reply(tr("Пришли целое число от 0 до 100, например 83%.",
+                           "Send a whole number from 0 to 100, such as 83%."))
+
+    @m.on_text(r"^\s*[0-9]{1,3}\s*%?\s*$")
+    async def receive_budget(ctx):
+        pending = pending_budget.get(ctx.chat)
+        if not pending or pending[1] <= time.monotonic():
+            pending_budget.pop(ctx.chat, None)
+            return None
+        percent = int(re.search(r"[0-9]+", ctx.text).group())
+        if percent > 100:
+            return tr("Введи целое число от 0 до 100.", "Enter a whole number from 0 to 100.")
+        pending_budget.pop(ctx.chat, None)
+        if not save_budget(pending[0], percent):
+            return tr("Аккаунт пропал из списка.", "This account is no longer in the list.")
+        return tr(f"Бюджет Codex установлен на {percent}%.", f"Codex budget set to {percent}%.")
 
     @m.callback("cap")
     async def cap(ctx):
         ident, _, percent = ctx.arg.partition(",")
         if percent not in {"0", "25", "50", "70", "80", "90", "95", "100"}:
             return await ctx.toast(tr("Выбери бюджет ещё раз.", "Choose the budget again."))
-        if not any(a.ident == ident for a in pool.accounts()):
+        if not save_budget(ident, int(percent)):
             return await ctx.toast(tr("Аккаунт пропал из списка.", "This account is no longer in the list."))
-        caps = m.state.get("caps")
-        if not isinstance(caps, dict):
-            caps = m.state["caps"] = {}
-        caps[ident] = int(percent)
-        m.save()
         await ctx.toast(f"{tr('Бюджет', 'Budget')} · {percent}%")
         await ctx.edit(tr("Бюджет сохранён.", "Budget saved."),
                        [[m.btn(tr("Аккаунт", "Account"), "account", ident, icon="back")]])

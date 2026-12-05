@@ -1180,8 +1180,10 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
                 try:
                     event = json.loads(line)
                 except (ValueError, TypeError):
+                    run.effects_possible = True
                     continue
                 if not isinstance(event, dict):
+                    run.effects_possible = True
                     continue
                 cid = event.get("conversation_id")
                 if event.get("event") == "init" and isinstance(cid, str) and cid:
@@ -1194,6 +1196,8 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
                 step = event.get("step_update") or {}
                 if not isinstance(step, dict):
                     continue
+                if step.get("step_type") == "tool":
+                    run.effects_possible = True
                 if on_step and step.get("step_type") == "tool" and step.get("state") in ("ACTIVE", "DONE"):
                     # Не показывать аргументы инструментов: там могут быть секреты.
                     mark = "▸ " if step["state"] == "ACTIVE" else "✓ "
@@ -1209,6 +1213,7 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
         try:
             _, diagnostic, backend_error = await wait_antigravity(proc, log_path, timeout, collect)
         except asyncio.TimeoutError:
+            run.effects_possible = True
             return tid, "", f"Gemini не отвечает: ожидание {timeout} с истекло, запрос остановлен."
         if run.cancelled:
             return tid, "", "остановлено"
@@ -1233,6 +1238,7 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
         log.warning("Antigravity runner failed: %s", type(e).__name__)
         err = "Antigravity: не удалось выполнить запрос"
     finally:
+        run.proc = None
         RUN_THREADS.pop(run_id, None)
     return tid, final, err
 
