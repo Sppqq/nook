@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import sys
 import time
@@ -36,6 +37,8 @@ import antigravity_limits
 from codex_pool import Pool as CodexPool, QUOTA_ERROR as POOL_QUOTA_ERROR, REFRESH as POOL_REFRESH, owned_path
 import mods as modsys
 import job_scheduler
+from codex_stream import BeforeTurnError, run_turn
+from telegram_stream import Draft, TelegramAPIError, TRANSPORT, checkpoint
 from agent_process import read_tail, stop_process_group
 from telegram_gateway import owner_message, private_callback, private_sender, valid_pair_code
 from tool_executor import ShellCalls
@@ -165,16 +168,18 @@ def ui_mode():
     return UI.get() or STATE.get("ui", "rich")
 
 
-async def tg(method, **params):
+async def tg(method, *, _timeout=None, **params):
     """Прямой вызов Bot API (aiogram пока не знает про rich-сообщения)."""
     global _http
     if _http is None or _http.closed:
         _http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
     params = {k: v for k, v in params.items() if v is not None}
-    async with _http.post(f"https://api.telegram.org/bot{CFG['bot_token']}/{method}", json=params) as r:
+    timeout = {"timeout": aiohttp.ClientTimeout(total=_timeout)} if _timeout else {}
+    async with _http.post(f"https://api.telegram.org/bot{CFG['bot_token']}/{method}", json=params, **timeout) as r:
         d = await r.json()
     if not d.get("ok"):
-        raise RuntimeError(d.get("description", "telegram error"))
+        raise TelegramAPIError(d.get("error_code", r.status), d.get("description", "Telegram error"),
+                               (d.get("parameters") or {}).get("retry_after"))
     return d["result"]
 
 
@@ -382,23 +387,28 @@ def md_to_html(text: str) -> str:
 
 
 def split_text(text: str, limit=TG_LIMIT):
-    chunks = []
-    while len(text) > limit:
-        cut = text.rfind("\n\n", 0, limit)
-        if cut < limit // 2:
-            cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        # не резать посреди ``` блока
-        if text[:cut].count("```") % 2:
-            pos = text.rfind("```", 0, cut)
-            if pos > 0:
-                cut = pos
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip("\n")
-    if text.strip():
-        chunks.append(text)
-    return chunks
+    chunks, fence = [], ""
+    opening = re.compile(r"(?m)^[ \t]*```([^\n`]*)$")
+    while text:
+        prefix = fence + "\n" if fence else ""
+        available = limit - len(prefix) - 4
+        if len(text) + len(prefix) <= limit:
+            piece = prefix + text
+            if len(piece) + 4 <= limit and len(opening.findall(piece)) % 2:
+                piece += "\n```"
+            chunks.append(piece)
+            break
+        cut = text.rfind("\n\n", 0, available)
+        if cut < available // 2:
+            cut = text.rfind("\n", 0, available)
+        boundary = cut >= available // 2
+        if not boundary:
+            cut = available
+        piece, text = text[:cut], text[cut + 1:] if boundary else text[cut:]
+        for match in opening.finditer(piece):
+            fence = "" if fence else "```" + match[1][:32]
+        chunks.append(prefix + piece + ("\n```" if fence else ""))
+    return [chunk for chunk in chunks if chunk.strip()]
 
 
 async def send(chat_id, text, reply_to=None, markup=None, silent=None):
@@ -521,9 +531,14 @@ class Run:
         self.started = time.time()
         self.antigravity_model = None
         self.effects_possible = False
+        self.cancel_hook = None
+        self.stream = None
 
     def cancel(self):
         self.cancelled = True
+        if self.cancel_hook:
+            self.cancel_hook()
+            return
         if self.proc and self.proc.returncode is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -558,25 +573,78 @@ def codex_env(run_id=None):
     return env
 
 
+PROGRESS_SENSITIVE = re.compile(
+    r"(?is)-----BEGIN [^\n-]+ PRIVATE KEY-----.*?(?:-----END [^\n-]+ PRIVATE KEY-----|\Z)"
+    r"|(?:password|passwd|secret|api[_-]?key|token|пароль|токен)\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)"
+    r"|(?:bearer|basic)\s+[A-Za-z0-9._+/=-]+"
+    r"|(?<=://)[^/@\s:]+:[^/@\s]+@"
+    r"|(?:/home/|/root/|/run/user/|/etc/|/tmp/|~/)[^\s]+"
+    r"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w]{8,}|\d{7,13}:[\w-]{15,})"
+)
+
+
 def describe_item(item, started):
-    t = item.get("type")
-    if t == "command_execution":
-        cmd = item.get("command", "")
-        cmd = re.sub(r"^/bin/(ba|z)?sh -l?c ", "", cmd).strip("'\"")
-        cmd = cmd.replace("\n", " ")[:90]
+    kind = item.get("type")
+    if kind == "command_execution":
+        command = item.get("command")
+        if not isinstance(command, str):
+            command = ""
+        command = re.sub(r"^/bin/(?:ba|z)?sh -l?c ", "", command).strip("'\"")
+        try:
+            args = shlex.split(command[:1000])
+        except ValueError:
+            args = []
+        tool = os.path.basename(args[0]) if args else ""
+        if (tool in ("pytest", "ruff", "shellcheck", "tsc", "mypy")
+                or (tool in ("python", "python3") and args[1:3] in
+                    (["-m", "unittest"], ["-m", "pytest"], ["-m", "py_compile"]))
+                or (tool in ("npm", "pnpm", "cargo", "go") and args[1:2] == ["test"])):
+            label = ui_text("Проверка", "Check")
+        else:
+            labels = {
+                "cat": ("Чтение файлов", "Reading files"),
+                "sed": ("Обработка текста", "Processing text"),
+                "head": ("Чтение файлов", "Reading files"),
+                "tail": ("Чтение файлов", "Reading files"),
+                "rg": ("Поиск по файлам", "Searching files"),
+                "grep": ("Поиск по файлам", "Searching files"),
+                "find": ("Поиск файлов", "Finding files"),
+                "ls": ("Просмотр списка файлов", "Listing files"),
+                "git": ("Операция Git", "Git operation"),
+                "journalctl": ("Просмотр журнала", "Checking logs"),
+                "curl": ("HTTP-запрос", "HTTP request"),
+                "ssh": ("Операция по SSH", "SSH operation"),
+            }
+            label = ui_text(*labels.get(tool, ("Выполнение команды", "Running a command")))
         if started:
-            return f"▸ {cmd}"
-        code = item.get("exit_code")
-        return f"{'✓' if code in (0, None) else '✗'} {cmd}"
-    if t == "file_change" and not started:
-        files = [os.path.basename(c.get("path", "?")) for c in item.get("changes", [])]
-        return "✎ " + ", ".join(files[:4])
-    if t == "web_search" and not started:
-        return "🔎 " + str(item.get("query", ""))[:80]
-    if t == "mcp_tool_call" and not started:
-        return f"🔧 {item.get('server', '')}.{item.get('tool', '')}"
-    if t == "agent_message" and not started:
-        return "💬 " + item.get("text", "").replace("\n", " ")[:120]
+            return f"▸ {label}"
+        return f"{'✓' if item.get('exit_code') in (0, None) else '✗'} {label}"
+    if kind == "file_change" and not started:
+        changes = item.get("changes")
+        if isinstance(changes, list) and changes:
+            count = len(changes)
+            return "✎ " + ui_text(f"Изменено файлов: {count}", f"Files changed: {count}")
+    if kind == "web_search":
+        return "🔎 " + (ui_text("Ищу в интернете", "Searching the web") if started else
+                        ui_text("Поиск в интернете завершён", "Web search finished"))
+    if kind == "mcp_tool_call":
+        return "🔧 " + (ui_text("Работает инструмент MCP", "MCP tool running") if started else
+                        ui_text("Инструмент MCP завершил работу", "MCP tool finished"))
+    if kind == "todo_list" and isinstance(item.get("items"), list):
+        items = item["items"]
+        if items:
+            done = sum(isinstance(entry, dict) and entry.get("completed") is True for entry in items)
+            return "☑ " + ui_text(f"Готово по плану: {done}/{len(items)}", f"Plan progress: {done}/{len(items)}")
+    if kind == "agent_message" and not started and item.get("phase") != "final_answer":
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            private = [CFG.get("bot_token"), *load_secrets().values()]
+            for secret in sorted({value for value in private if isinstance(value, str) and len(value) >= 4},
+                                 key=len, reverse=True):
+                text = text.replace(secret, "[скрыто]")
+            text = PROGRESS_SENSITIVE.sub("[скрыто]", text)
+            text = " ".join(text.split())
+            return "💬 " + (text[:220].rsplit(" ", 1)[0] + "…" if len(text) > 220 else text)
     return None
 
 
@@ -638,6 +706,60 @@ async def run_codex(prompt, thread_id=None, images=(), on_step=None, run=None, t
 
 async def _run_codex(prompt, thread_id=None, images=(), on_step=None, run: Run = None,
                      timeout=USER_TIMEOUT, *, account_env=None):
+    """Запустить интерактивный поток, сохранив exec для фоновых задач и сбоя до старта."""
+    if run and run.stream:
+        try:
+            return await run_codex_stream(prompt, thread_id, images, run, timeout, account_env)
+        except BeforeTurnError:
+            if run.cancelled:
+                return thread_id, "", codex_stream_error("interrupted", "")
+            log.warning("Codex App Server unavailable before the turn; using exec")
+    return await run_codex_exec(prompt, thread_id, images, on_step, run, timeout,
+                                account_env=account_env)
+
+
+def codex_stream_error(status, diagnostic):
+    if status == "completed":
+        return None
+    if status == "interrupted":
+        return ui_text("Остановлено.", "Stopped.")
+    if POOL_QUOTA_ERROR.search(diagnostic):
+        return ui_text("Лимит Codex исчерпан (usage limit).", "Codex usage limit reached.")
+    if LIMIT_RE.search(diagnostic):
+        return ui_text("Codex ограничил частоту запросов (rate limit).", "Codex rate limit reached.")
+    if re.search(r"401|unauthori|log ?in|refresh.?token|expired", diagnostic, re.I):
+        return ui_text("Слетела авторизация Codex. Нажми «Войти в Codex».",
+                       "Codex authorization expired. Choose Sign in to Codex.")
+    if status == "timeout":
+        return ui_text("Codex не закончил в отведённое время.", "Codex turn timed out.")
+    if status == "connection":
+        return ui_text("Связь с Codex прервалась.", "The Codex connection ended.")
+    return ui_text("Codex завершил задачу с ошибкой.", "Codex could not finish this task.")
+
+
+async def run_codex_stream(prompt, thread_id, images, run, timeout, account_env):
+    model = CFG.get("model")
+    run_id = uuid.uuid4().hex[:12]
+    command = [CODEX, "app-server", "-c",
+               f"model_auto_compact_token_limit={int(CFG.get('compact_tokens', COMPACT_TOKENS))}"]
+    env = codex_env(run_id)
+    if account_env is not None:
+        command += ["-c", 'cli_auth_credentials_store="file"', "-c", 'model_provider="openai"']
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("CODEX_API_KEY", None)
+        env.update(account_env)
+
+    def bind_thread(identifier):
+        RUN_THREADS[run_id] = identifier
+        run.stream.thread = identifier
+        run.stream.save()
+
+    return await run_turn(command, HOME, env, prompt, thread_id, images, model,
+                          CFG.get("effort"), run, timeout, bind_thread, codex_stream_error)
+
+
+async def run_codex_exec(prompt, thread_id=None, images=(), on_step=None, run: Run = None,
+                         timeout=USER_TIMEOUT, *, account_env=None):
     """Запустить codex exec (или resume); вернуть (thread_id, final_text, error)."""
     out_file = os.path.join(HOME, "spool", f"last-{uuid.uuid4().hex[:8]}.txt")
     cmd = [CODEX, "exec", "--json", "--skip-git-repo-check", "-C", HOME,
@@ -692,13 +814,13 @@ async def _run_codex(prompt, thread_id=None, images=(), on_step=None, run: Run =
                     continue
                 new_thread = reported
                 RUN_THREADS[run_id] = new_thread
-            elif et in ("item.started", "item.completed"):
+            elif et in ("item.started", "item.updated", "item.completed"):
                 item = ev.get("item")
                 if not isinstance(item, dict):
                     run.effects_possible = True
                     continue
                 kind = item.get("type")
-                if kind not in ("reasoning", "agent_message", "todo_list"):
+                if et == "item.updated" or kind not in ("reasoning", "agent_message", "todo_list"):
                     run.effects_possible = True
                 if not isinstance(kind, str):
                     continue
@@ -708,7 +830,7 @@ async def _run_codex(prompt, thread_id=None, images=(), on_step=None, run: Run =
                         run.effects_possible = True
                         continue
                     last_msg = text
-                if on_step:
+                if on_step and (et != "item.updated" or kind == "todo_list"):
                     line = describe_item(item, et == "item.started")
                     if line:
                         await on_step(line)
@@ -1058,8 +1180,10 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
                 try:
                     event = json.loads(line)
                 except (ValueError, TypeError):
+                    run.effects_possible = True
                     continue
                 if not isinstance(event, dict):
+                    run.effects_possible = True
                     continue
                 cid = event.get("conversation_id")
                 if event.get("event") == "init" and isinstance(cid, str) and cid:
@@ -1072,6 +1196,8 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
                 step = event.get("step_update") or {}
                 if not isinstance(step, dict):
                     continue
+                if step.get("step_type") == "tool":
+                    run.effects_possible = True
                 if on_step and step.get("step_type") == "tool" and step.get("state") in ("ACTIVE", "DONE"):
                     # Не показывать аргументы инструментов: там могут быть секреты.
                     mark = "▸ " if step["state"] == "ACTIVE" else "✓ "
@@ -1087,6 +1213,7 @@ async def _stream_antigravity(cmd, tid, conversations, run_id, run, on_step, tim
         try:
             _, diagnostic, backend_error = await wait_antigravity(proc, log_path, timeout, collect)
         except asyncio.TimeoutError:
+            run.effects_possible = True
             return tid, "", f"Gemini не отвечает: ожидание {timeout} с истекло, запрос остановлен."
         if run.cancelled:
             return tid, "", "остановлено"
@@ -1436,6 +1563,155 @@ class Progress:
             pass
 
 
+NATIVE_CHECKPOINTS = Path(HOME) / "spool" / "native-streams"
+ACTIVE_DRAFTS = {}
+
+
+def draft_keyboard(identifier):
+    return kb((btn(ui_text("Остановить", "Stop"), f"stop:d:{identifier}", "stop", "danger"),))
+
+
+def json_keyboard(markup):
+    return markup.model_dump(mode="json", exclude_none=True) if markup else None
+
+
+async def retry_rate_limit(method, **params):
+    for attempt in range(3):
+        try:
+            return await tg(method, **params, _timeout=10)
+        except TelegramAPIError as exc:
+            if exc.code != 429 or attempt == 2 or not exc.retry_after or exc.retry_after > 30:
+                raise
+            await asyncio.sleep(exc.retry_after)
+
+
+async def native_classic(method, chat, text, markup, **params):
+    try:
+        return await retry_rate_limit(method, chat_id=chat, text=md_to_html(text),
+                                      parse_mode="HTML", reply_markup=json_keyboard(markup), **params)
+    except TelegramAPIError as exc:
+        if method == "editMessageText" and exc.code == 400 and "not modified" in str(exc):
+            return None
+        if exc.code != 400 or not re.search(r"pars|entit|tag", str(exc), re.I):
+            raise
+        return await retry_rate_limit(method, chat_id=chat, text=plain(text),
+                                      reply_markup=json_keyboard(markup), **params)
+
+
+async def native_send(chat, text, markup, reply_to, rich):
+    ids = []
+    reply = {"message_id": reply_to, "allow_sending_without_reply": True} if reply_to else None
+    chunks = split_text(text, RICH_LIMIT if rich else 3900)
+    for index, chunk in enumerate(chunks):
+        buttons = markup if index == len(chunks) - 1 else None
+        if rich:
+            try:
+                message = await retry_rate_limit("sendRichMessage", chat_id=chat, rich_message=rich_payload(chunk, buttons),
+                                                 reply_parameters=reply)
+                mid = message["message_id"]
+                sent_put(mid, chunk, buttons)
+                ids.append(mid)
+                reply = None
+                continue
+            except TelegramAPIError as exc:
+                if exc.code not in (400, 404, 405, 501):
+                    raise
+        pieces = split_text(chunk, 3900)
+        for part_index, part in enumerate(pieces):
+            part_buttons = buttons if part_index == len(pieces) - 1 else None
+            message = await native_classic("sendMessage", chat, part, part_buttons, reply_parameters=reply)
+            mid = message["message_id"]
+            sent_put(mid, part, part_buttons)
+            ids.append(mid)
+            reply = None
+    return ids
+
+
+async def native_deliver(draft, text, markup):
+    draft.phase = "delivering"
+    draft.partial = text
+    draft.save()
+    ids = []
+    if draft.msg_id:
+        chunks = split_text(text, 3900)
+        first, rest = chunks[0], chunks[1:]
+        buttons = None if rest else markup
+        try:
+            await native_classic("editMessageText", draft.chat, first, buttons, message_id=draft.msg_id)
+        except TelegramAPIError as exc:
+            if exc.code != 400 or "not found" not in str(exc):
+                raise
+        else:
+            ids.append(draft.msg_id)
+            draft.cache(draft.msg_id, first, buttons)
+            if rest:
+                for index, chunk in enumerate(rest):
+                    ids.extend(await native_send(draft.chat, chunk,
+                                                  markup if index == len(rest) - 1 else None, None, False))
+    if not ids:
+        ids = await native_send(draft.chat, text, markup, draft.reply_to, ui_mode() == "rich")
+    draft.clear()
+    return ids
+
+
+def stop_draft(chat, identifier, topic=None):
+    draft = ACTIVE_DRAFTS.get(identifier)
+    if (draft and not draft.closed and chat == draft.chat == STATE["owner_id"]
+            and topic is None and not draft.run.cancelled):
+        draft.run.cancel()
+        return True
+    return False
+
+
+@dp.stopped_message_generation()
+async def native_generation_stopped(event):
+    if event.chat.type == "private":
+        stop_draft(event.chat.id, event.draft_id, event.message_thread_id)
+
+
+async def recover_native_drafts():
+    for path in sorted(NATIVE_CHECKPOINTS.glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                continue
+            chat, thread = data.get("chat"), data.get("thread")
+            msg = data.get("message")
+            if chat != STATE["owner_id"] or data.get("phase") != "active":
+                path.unlink(missing_ok=True)
+                continue
+            if (data.get("set_main") and thread
+                    and STATE.get("main_thread") in (None, data.get("previous_thread"), thread)):
+                STATE["main_thread"], STATE["main_at"] = thread, time.time()
+                save_state()
+            body = data.get("partial", "")
+            if not body and not msg:
+                path.unlink(missing_ok=True)
+                continue
+            note = ("Work stopped when I restarted." if data.get("english")
+                    else "Работа прервалась при перезапуске.")
+            text = (body + "\n\n" + note).strip()
+            # Claim before the API write. An unknown delivery outcome must never replay on restart.
+            data["phase"] = "recovering"
+            checkpoint(NATIVE_CHECKPOINTS, int(path.stem), data)
+            if msg:
+                text = split_text(text, 3900)[0]
+                try:
+                    await native_classic("editMessageText", chat, text, None, message_id=msg)
+                except TelegramAPIError as exc:
+                    if exc.code != 400 or "not found" not in str(exc):
+                        raise
+                    msg = None
+                else:
+                    sent_put(msg, text, None)
+            if not msg:
+                msg = (await native_send(chat, text, None, data.get("reply_to"), data.get("rich")))[-1]
+            remember_msg(msg, thread)
+            path.unlink(missing_ok=True)
+        except (TelegramAPIError, *TRANSPORT, KeyError, TypeError):
+            log.warning("could not restore the interrupted Telegram draft")
+
+
 SILENT_RE = re.compile(r"^\W*SILENT\W*$", re.I)
 PROGRESS_RUNS = {}  # id сообщения (прогресс или сообщение хозяина) -> Run: «отмена» реплаем
 
@@ -1516,18 +1792,24 @@ async def resume_loop():
         await asyncio.sleep(60)
 
 
-async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("busy") + " думаю",
+async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=None,
                    reply_to=None, show_progress=True, background=False, set_main=False,
                    header="", incident=None, task=None, resumed=False, report_success=False):
     """Выполнить задачу в очереди lane и отправить результат хозяину."""
     chat = STATE["owner_id"]
     if not chat:
         return
+    if title is None:
+        title = f"{E('busy')} {ui_text('Разбираю запрос', 'Reviewing your request')}"
     if lane.lock.locked() and not background:
         lane.waiting += 1
-        wait_mid = await send(chat, f"{E('jobs')} закончу текущее и возьмусь", reply_to=reply_to, silent=True,
-                              markup=kb((btn("Остановить текущее", "stop:p" if lane is user_lane else "stop:bg",
-                                             "stop", "danger"),)))
+        receipt = ui_text(
+            "Запрос припаркован в очереди.\n\nПодхвачу сам, когда дойдёт очередь.",
+            "Your request is parked in the queue.\n\nI'll pick it up when it's your turn.",
+        )
+        wait_mid = await send(chat, f"{E('jobs')} {receipt}", reply_to=reply_to, silent=True,
+                              markup=kb((btn(ui_text("Остановить текущую задачу", "Stop current task"),
+                                             "stop:p" if lane is user_lane else "stop:bg", "stop", "danger"),)))
     else:
         wait_mid = None
     async with lane.lock:
@@ -1537,10 +1819,22 @@ async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("bu
             lane.waiting -= 1
         run = Run()
         lane.current = run
-        prog = Progress(chat, title) if show_progress else None
+        native = show_progress and lane is user_lane and not background and CFG.get("native_streaming", True)
+        if native:
+            prog = Draft(chat, run, STATE.get("reasoning_display"), STATE.get("ui_language") == "en",
+                         ui_mode() == "rich", NATIVE_CHECKPOINTS,
+                         [CFG.get("bot_token"), *load_secrets().values()], tg, rich_payload,
+                         lambda identifier: json_keyboard(draft_keyboard(identifier)), sent_put, reply_to)
+            run.stream = prog
+            prog.set_main, prog.previous_thread = set_main, thread_id
+            ACTIVE_DRAFTS[prog.identifier] = prog
+        else:
+            prog = Progress(chat, title) if show_progress else None
         try:
             engine = engine_for(thread_id)
-            if prog:
+            if native:
+                await prog.start()
+            elif prog:
                 if engine == "mercury":
                     prog.title = prog.title + " ⚡"
                 await prog.start(reply_to)
@@ -1554,7 +1848,10 @@ async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("bu
             lane.current = None
             if prog:
                 await prog.finish()
-                PROGRESS_RUNS.pop(prog.msg_id, None)
+                if native:
+                    ACTIVE_DRAFTS.pop(prog.identifier, None)
+                elif prog.msg_id:
+                    PROGRESS_RUNS.pop(prog.msg_id, None)
             if reply_to:
                 PROGRESS_RUNS.pop(reply_to, None)
         if thread_id and tid and tid != thread_id:  # разговор-двойник на другом движке — дальше продолжать его же
@@ -1574,7 +1871,12 @@ async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("bu
             else:
                 await pause_for_limit(dict(lane=lane.name, prompt=prompt, thread=tid or thread_id, title=title,
                                            background=background, header=header, task=task, reply_to=reply_to,
-                                           set_main=set_main, incident=incident, images=list(images)), final)
+                                           set_main=set_main, incident=incident, images=list(images)),
+                                      prog.safe(final, preview=True) if native else final)
+                if native:
+                    if prog.msg_id:
+                        await delete_msgs(chat, [prog.msg_id])
+                    prog.clear()
                 return tid
         if background and not err and (not final or SILENT_RE.match(final)):
             log.info("bg task silent: %s", prompt[:80])
@@ -1586,7 +1888,24 @@ async def run_task(lane: Lane, prompt, *, thread_id=None, images=(), title=E("bu
         markup = result_kb(final, incident, err, fav=bool(task), mercury=is_mercury_thread(tid)) if tid else kb(back())
         if background or run.cancelled:
             markup = with_close(markup)
-        mid = await send(chat, text.strip() or "(нет ответа)", reply_to=reply_to, markup=markup)
+        if native:
+            final = prog.safe(final or "")
+            text = prog.safe(text.strip()) or "(нет ответа)"
+            try:
+                ids = await native_deliver(prog, text, markup)
+            except (TelegramAPIError, *TRANSPORT):
+                # There is no Telegram idempotency key for a permanent send.
+                log.warning("final native reply could not be acknowledged")
+                return not err and not run.cancelled if report_success else tid
+            mid = ids[-1]
+            if len(ids) > 1:
+                groups = STATE.setdefault("msg_groups", {})
+                groups[str(mid)] = ids[:-1]
+                for key in list(groups)[:-200]:
+                    del groups[key]
+                save_state()
+        else:
+            mid = await send(chat, text.strip() or "(нет ответа)", reply_to=reply_to, markup=markup)
         remember_msg(mid, tid)
         if multi_questions(final):
             mq = STATE.setdefault("mq", {})
@@ -1641,6 +1960,10 @@ async def view_settings():
 
 async def view_settings_answers():
     return settings_view(STATE, btn, kb, "answers")
+
+
+async def view_settings_stream():
+    return settings_view(STATE, btn, kb, "stream")
 
 
 async def view_settings_menu():
@@ -2300,7 +2623,7 @@ async def view_more():
 
 
 VIEWS = {"settings": view_settings, "settings_answers": view_settings_answers,
-         "settings_menu": view_settings_menu, "settings_look": view_settings_look, "menu": view_menu, "status": view_status, "limits": view_limits,
+         "settings_stream": view_settings_stream, "settings_menu": view_settings_menu, "settings_look": view_settings_look, "menu": view_menu, "status": view_status, "limits": view_limits,
          "jobs": view_jobs, "more": view_more, "model": view_model, "muted": view_muted,
          "skills": view_skills, "root": view_root, "nodes": view_nodes}
 
@@ -2518,6 +2841,12 @@ async def handle_button(cb: CallbackQuery):
     if data == "stop":
         await cb.answer(stop_all())
         return await show(chat, "menu", mid) if is_view_msg(mid) else None
+    if data.startswith("stop:d:"):
+        identifier = data.removeprefix("stop:d:")
+        active = identifier.isascii() and identifier.isdecimal() and len(identifier) <= 10
+        stopped = active and stop_draft(chat, int(identifier))
+        return await cb.answer(ui_text("Останавливаю.", "Stopping.") if stopped else
+                               ui_text("Задача уже завершилась.", "The turn has ended."))
     if data == "stop:p":  # кнопка под прогрессом — останавливает только задачу хозяина
         return await cb.answer(stop_all([user_lane]))
     if data == "stop:bg":
@@ -5507,6 +5836,7 @@ async def run_main():
     if STATE["owner_id"] and not STATE["introduced"]:
         # хозяин задан в config.json — привязка не нужна, сразу осмотреться
         asyncio.create_task(introduce())
+    await recover_native_drafts()
     await dp.start_polling(bot)
 
 

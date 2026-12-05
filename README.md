@@ -75,6 +75,47 @@ We have not run all three projects under the same workload. The process snapshot
 
 ## Update without reinstalling
 
+Already running an older Domovoy? [Send this upgrade request to your agent](#upgrade-an-existing-nook-with-your-agent).
+
+### Upgrade an existing Nook with your agent
+
+Send your agent this repository and the following request. This flow is for
+an existing Linux installation supervised by a user systemd service.
+
+> Update the Nook or Domovoy installation you manage to `0.1.2-nightly.20261205` from
+> [Sppqq/nook Releases](https://github.com/Sppqq/nook/releases). I authorize
+> the restart. Read the instructions in this README and run the upgrade as
+> the existing service user. Keep local modules and changes. If the upgrade
+> reports a conflict or the release is unavailable, report the reason.
+
+After the release appears in GitHub Releases, run this from the installed
+folder. The command uses that folder as the upgrade target.
+
+```bash
+(
+  f=$(mktemp "$HOME/.nook-upgrade.XXXXXXXX") || exit 1
+  if curl -fsSL --retry 3 https://raw.githubusercontent.com/Sppqq/nook/main/bootstrap.sh -o "$f" &&
+    systemd-run --user --collect --on-active=5s --timer-property=AccuracySec=1s --unit=nook-upgrade --working-directory="$HOME" \
+      /usr/bin/bash -c 'trap '\''rm -f -- "$1"'\'' EXIT; bash "$@"' nook-upgrade "$f" \
+      --upgrade --home "$PWD" --version 0.1.2-nightly.20261205 --yes
+  then
+    exit 0
+  else
+    code=$?
+    rm -f -- "$f"
+    exit "$code"
+  fi
+)
+```
+
+If you are Nook and this request arrived through your own Telegram bot,
+report that the update was queued and finish the current task. The temporary
+systemd service can keep running after Nook restarts. An external SSH agent
+can check `journalctl --user -u nook-upgrade.service -n 40 --no-pager`.
+The upgrader reports the final status and backup path. It verifies the
+release, preserves local modules and compatible edits, and restores the
+previous installation if the replacement fails its startup checks.
+
 For a managed release, open **More → Mods → Updates and backups → Check for updates**, review the version, and select **Install with backup**. Nook preserves your configuration, memory, conversations, keys, and custom extensions. Conflicting local source changes stop the update. A separate supervisor waits for current tasks, restarts the bot, checks startup and rolls back if it fails.
 
 Original v0.1.1 installations use **More → Mods → Обновить Nook** for compatible updates from `main`. Original v0.1.0 installations need the one-time signed SSH migration. See the [upgrade guide](docs/UPDATES.md#upgrade-an-existing-bot).

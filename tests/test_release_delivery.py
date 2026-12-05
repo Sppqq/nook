@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -57,6 +59,52 @@ class ReleaseDeliveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, 'signature rejected'):
                     installer.migrate_from_release('/legacy home', version)
                 run.assert_not_called()
+
+    @unittest.skipIf(os.geteuid() == 0, 'bootstrap must run under a regular user')
+    def test_bootstrap_upgrade_runs_without_a_controlling_terminal(self):
+        bootstrap = Path(__file__).resolve().parents[1] / 'bootstrap.sh'
+        with tempfile.TemporaryDirectory() as name:
+            python = Path(name) / 'python3'
+            python.write_text('#!/bin/sh\n'
+                              'case "$1" in\n'
+                              '  -c) exit 0 ;;\n'
+                              '  -) cat > /dev/null; exit 0 ;;\n'
+                              'esac\n'
+                              'test "$(readlink /proc/self/fd/0)" = /dev/null || exit 9\n'
+                              'printf "%s\\n" "$@"\n')
+            python.chmod(0o700)
+            env = dict(os.environ, PATH=f'{name}:{os.environ["PATH"]}')
+            flags = ['--upgrade', '--version', '0.1.2-nightly.20261205', '--yes']
+            common = dict(stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          start_new_session=True, env=env, timeout=15)
+            upgrade = subprocess.run(['bash', str(bootstrap), *flags], **common)
+            install = subprocess.run(['bash', str(bootstrap), '--yes'], **common)
+        self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+        self.assertEqual(upgrade.stdout.splitlines()[1:], flags)
+        self.assertEqual(install.returncode, 1)
+        self.assertIn('интерактивный SSH', install.stdout)
+
+    def test_upgrade_detects_install_and_runs_only_signed_supervisor(self):
+        version = '0.1.2-nightly.20261205'
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            home = root / 'domovoy'
+            home.mkdir()
+            for filename in ('config.json', 'MANIFEST.json'):
+                (home / filename).touch()
+            source = root / 'verified'
+            source.mkdir()
+            (source / 'legacy_migration.py').write_text('UPGRADE_PROTOCOL = 1\n')
+            with (patch.object(installer.Path, 'home', return_value=root),
+                  patch.object(installer.Path, 'cwd', return_value=root),
+                  patch('nook_update.list_releases', return_value=[release(version)]),
+                  patch('nook_update.fetch_release_source', return_value=(source, 'a' * 40)),
+                  patch.object(installer.subprocess, 'run') as run):
+                run.return_value.returncode = 0
+                self.assertEqual(installer.migrate_from_release(None, version, upgrade=True), 0)
+                self.assertEqual(run.call_args.args[0][1:],
+                                 [str(source / 'legacy_migration.py'), 'upgrade', '--home',
+                                  str(home), '--target-version', version])
 
     def test_migration_channel_resolves_latest_eligible_signed_version(self):
         with tempfile.TemporaryDirectory() as name:

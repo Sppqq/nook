@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -66,6 +67,22 @@ class LegacyMigrationPlannerTests(unittest.TestCase):
         if not legacy:
             manifest['update_api'] = 1
         (root / 'MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
+
+    def test_upgrade_selects_bot_service_even_if_worker_shares_working_directory(self):
+        def systemctl(args, **kwargs):
+            if 'list-units' in args:
+                return subprocess.CompletedProcess(args, 0, 'nook.service active\nnook-upgrade.service active\n')
+            unit = args[3]
+            python = self.home / '.venv/bin/python'
+            command = (f'path={python} ; argv[]={python} {self.home / "bot.py"} ;'
+                       if unit == 'nook.service' else 'path=/bin/bash ; argv[]=/bin/bash bootstrap.sh ;')
+            return subprocess.CompletedProcess(
+                args, 0, f'WorkingDirectory={self.home}\nActiveState=active\nExecStart={{ {command} }}\n')
+
+        with patch.object(migration.subprocess, 'run', side_effect=systemctl):
+            self.assertEqual(migration._user_service(self.home, verify_entrypoint=True), 'nook.service')
+            with self.assertRaises(migration.MigrationError):
+                migration._user_service(self.home)
 
     def test_identifies_both_historical_update_paths(self):
         self.assertEqual(migration.identify_install(self.home).updater, 'one-shot')
@@ -187,6 +204,74 @@ class LegacyMigrationPlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(migration.MigrationError, 'хеш'):
             migration.plan_source_migration(
                 self.home, self.old, self.new, old_revision=migration.LEGACY_COMMITS['0.1.0'])
+
+    def _managed_source(self, version='0.1.2-nightly.20261126'):
+        self.old = self.root / 'installed-release' / 'source'
+        self.old.mkdir(parents=True)
+        self.old_files['bot.py'] = 'TITLE = "old"\n\n\nFEATURE = "base"\n'
+        self._source(self.old, self.old_files, version, legacy=False)
+        self._copy_files(self.old_files, self.home)
+        manifest = self.old / 'MANIFEST.json'
+        (self.home / manifest.name).write_bytes(manifest.read_bytes())
+        baseline = {name: nook_update.digest((self.home / name).read_bytes())
+                    for name in set(self.old_files) | {manifest.name}}
+        (self.home / nook_update.STATE).write_text(json.dumps({
+            'schema': 1, 'revision': 'a' * 40, 'files': baseline}))
+        (self.old.parent / 'MIGRATION_SOURCE.json').write_text(json.dumps({
+            'schema': 1, 'version': version, 'revision': 'a' * 40,
+            'verified_by': 'nook_update.fetch_release_source'}))
+        self.target_files['bot.py'] = 'TITLE = "new"\n\n\nFEATURE = "base"\n'
+        self.target_files['VERSION'] = '0.1.2-nightly.20261205\n'
+        self._source(self.new, self.target_files, '0.1.2-nightly.20261205', legacy=False)
+        (self.new.parent / 'MIGRATION_SOURCE.json').write_text(json.dumps({
+            'schema': 1, 'version': '0.1.2-nightly.20261205', 'revision': 'b' * 40,
+            'verified_by': 'nook_update.fetch_release_source'}))
+
+    def test_upgrade_combines_nonoverlapping_edits_using_verified_baseline(self):
+        self._managed_source()
+        local = self.home / 'bot.py'
+        local.write_text('TITLE = "old"\n\n\nFEATURE = "custom"\n')
+        local.chmod(0o600)
+        backup = self.root / 'backup'
+        with patch.object(migration, 'build_staged_environment',
+                          side_effect=lambda home, build, *args, **kwargs: (build / '.venv/bin').mkdir(parents=True)):
+            result = migration.migrate_transaction(
+                self.home, self.old, self.new, old_revision='a' * 40, target_revision='b' * 40,
+                backup=backup, stage=self.root / 'stage', journal=migration._journal_path(self.home),
+                stop_service=lambda: None, start_service=lambda: None,
+                health_check=lambda home, version: True, upgrade=True)
+        self.assertEqual(result['merged_local'], ['bot.py'])
+        self.assertEqual(local.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(local.read_text(), 'TITLE = "new"\n\n\nFEATURE = "custom"\n')
+        self.assertEqual((backup / 'bot.py').read_text(), 'TITLE = "old"\n\n\nFEATURE = "custom"\n')
+        self.assertEqual((self.home / 'mods/custom.py').read_text(), 'LOCAL = True\n')
+        self.assertEqual(nook_update.update_settings(self.home)['channel'], 'nightly')
+        self.assertEqual(nook_update.update_settings(self.home)['auto_mode'], 'off')
+        self.assertEqual(nook_update.baseline(self.home)['files']['bot.py'],
+                         nook_update.digest((self.new / 'bot.py').read_bytes()))
+        self.assertFalse(migration.startup_held(self.home))
+
+    def test_upgrade_conflicting_edit_stops_before_service_stop_or_backup(self):
+        self._managed_source()
+        local = self.home / 'bot.py'
+        local.write_text('TITLE = "custom"\n\n\nFEATURE = "base"\n')
+        backup = self.root / 'backup'
+        journal = migration._journal_path(self.home)
+        with self.assertRaisesRegex(migration.MigrationError, 'конфликтов: bot.py'):
+            migration.migrate_transaction(
+                self.home, self.old, self.new, old_revision='a' * 40, target_revision='b' * 40,
+                backup=backup, stage=self.root / 'stage', journal=journal,
+                stop_service=lambda: self.fail('live service was stopped'), start_service=lambda: None,
+                health_check=lambda home, version: True, upgrade=True)
+        self.assertEqual(local.read_text(), 'TITLE = "custom"\n\n\nFEATURE = "base"\n')
+        self.assertFalse(journal.exists())
+        self.assertFalse(backup.exists())
+
+    def test_upgrade_rejects_unverified_installed_release(self):
+        self._managed_source()
+        (self.old.parent / 'MIGRATION_SOURCE.json').unlink()
+        with self.assertRaises(migration.MigrationError):
+            migration.plan_source_migration(self.home, self.old, self.new, old_revision='a' * 40, upgrade=True)
 
     def test_complete_snapshot_and_side_by_side_stage_preserve_runtime(self):
         plan = migration.plan_source_migration(
