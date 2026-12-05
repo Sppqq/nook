@@ -6,6 +6,7 @@
 - Stop generation from the Telegram draft, preserve partial replies, and recover interrupted output after a restart. Fall back to plain drafts or an edited message when rich drafts are unavailable.
 - Use the selected Codex pool account for streamed requests, with quota checks and safe failover before possible side effects.
 - Add the optional Antigravity account pool with account selection, per-account budgets, quota forecasts, and opt-in reset notifications and weekly warm-up.
+- Add one SSH upgrade command for verified legacy and managed installations. Preserve separate custom modules, merge compatible source edits, verify a complete backup, and restore the old service if startup fails.
 - Give queued Telegram requests a clearer receipt with a button to stop the current task. The receipt clears when the queued request starts.
 
 ## 0.1.2-nightly.20261126

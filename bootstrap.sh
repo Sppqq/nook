@@ -28,7 +28,7 @@ import urllib.request
 
 # BEGIN PINNED LOADER
 files = {
-    'installer_source.py': ('a033260642c00e2c79101329318d88ebc51120a4', '40be2110f42b44b29d35b79c4a9887bf2a3d3f8f2049463bf5a7a60fa4f91a7f'),
+    'installer_source.py': ('9361397a062a7557efb87de8a2ef0700c311eb22', 'a0d68e657a83aef17e015402be98bb22a543f4b527db7e83642aaa26be8ea859'),
     'nook_update.py': ('fb07491100714cce52dcdbf8bc4a36c0b100b894', 'fb6e7bc620cd09c19a6a8f8a634f4249da0080df89c65ccd6975171a8bc2c8fb'),
     'release_channels.py': ('9cdcc152efa696fb2d6d0d4ab0798d253ead723e', '7bdda296f51f59ff61e25dc8a8b6fb9b784620ca2fb6bf119895e34faae501f6'),
 }

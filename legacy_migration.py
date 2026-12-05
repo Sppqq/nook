@@ -1,4 +1,4 @@
-"""Fail-closed source planner for the two published pre-channel Nook installs."""
+"""Build, switch, and recover installations rooted in a verified Nook release."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import ctypes
@@ -8,26 +8,30 @@ import hashlib
 import json
 import os
 import argparse
+import ast
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
+import tempfile
 import uuid
 
 import nook_update
 
 
+UPGRADE_PROTOCOL = 1
 LEGACY_COMMITS = {
     '0.1.0': '4a4effab305745d2e569ca28885b8d58ccf549d6',
     '0.1.1': '5f4a9bfb1811160c763dc7380a48f7dbd50835b3',
 }
 MAX_SOURCE_FILES = 2500
 MAX_FILE_SIZE = 8 * 1024 * 1024
-MAX_TREE_ENTRIES = 50000
-MAX_TREE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_TREE_ENTRIES = 200000
+MAX_TREE_BYTES = 16 * 1024 * 1024 * 1024
 CUTOVER_MARKER = 'spool/migrations/legacy-source-plan.json'
 
 
@@ -122,14 +126,17 @@ def _source_manifest(root, *, legacy_version=None):
     return manifest
 
 
-def identify_install(home):
+def identify_install(home, *, managed_revision=None):
     """Recognize exact legacy major versions without changing the installation."""
     home = Path(home)
     manifest = _read_json(home / 'MANIFEST.json')
     version = manifest.get('version')
     commit = LEGACY_COMMITS.get(version)
     if not commit:
-        raise MigrationError('Поддерживаются только точные версии Nook 0.1.0 и 0.1.1.')
+        if (not managed_revision or not re.fullmatch(r'[a-f0-9]{40}', managed_revision)
+                or manifest.get('update_api') != 1):
+            raise MigrationError('Нужен проверяемый публичный исходник установленного Nook.')
+        commit = managed_revision
     hashes = manifest.get('sha256')
     if manifest.get('format') != 1 or not isinstance(hashes, dict):
         raise MigrationError('Формат исходного MANIFEST.json не поддерживается.')
@@ -143,8 +150,8 @@ def identify_install(home):
         installed = home / name
         if installed.is_symlink():
             raise MigrationError('Ссылка вместо исходного файла: ' + name)
-    updater = 'telegram' if version == '0.1.1' else 'one-shot'
-    if (home / 'mods/self_update.py').is_file() != (version == '0.1.1'):
+    updater = {'0.1.0': 'one-shot', '0.1.1': 'telegram'}.get(version, 'managed')
+    if updater != 'managed' and (home / 'mods/self_update.py').is_file() != (version == '0.1.1'):
         raise MigrationError('Содержимое инстанса не соответствует опубликованному профилю ' + version + '.')
     return InstallProfile(version, commit, updater, len(hashes), False)
 
@@ -198,21 +205,67 @@ def fetch_target_release(release, destination):
         raise MigrationError('Не удалось подтвердить происхождение целевой версии.') from None
 
 
-def plan_source_migration(home, old_source, target_source, *, old_revision):
+def verified_release_manifest(source, revision):
+    source = Path(source)
+    manifest = _source_manifest(source)
+    provenance = source.parent / 'MIGRATION_SOURCE.json'
+    if (not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}', revision)
+            or provenance.is_symlink()):
+        raise MigrationError('Релиз не закреплён за проверенным Git commit.')
+    proof = _read_json(provenance)
+    if (proof.get('schema'), proof.get('version'), proof.get('revision'), proof.get('verified_by')) != (
+            1, manifest['version'], revision, 'nook_update.fetch_release_source'):
+        raise MigrationError('Подпись и версия релиза не подтверждены.')
+    return manifest
+
+
+def merge_local_source(name, current, old_data, new_data):
+    if (Path(name).suffix not in {'.py', '.sh', '.md', '.txt'} or name in nook_update.REQUIREMENTS
+            or any(not item or b'\x00' in item or len(item) > MAX_FILE_SIZE
+                   for item in (current, old_data, new_data))):
+        return None
+    try:
+        for content in (current, old_data, new_data):
+            content.decode('utf-8')
+        with tempfile.TemporaryDirectory(prefix='nook-merge-') as tmp:
+            files = [Path(tmp) / entry for entry in ('local', 'base', 'release')]
+            for path, content in zip(files, (current, old_data, new_data)):
+                path.write_bytes(content)
+            result = subprocess.run(['git', 'merge-file', '-p', '--', *map(str, files)],
+                                    cwd=tmp, capture_output=True, timeout=30)
+        if result.returncode or len(result.stdout) > MAX_FILE_SIZE:
+            return None
+        if name.endswith('.py'):
+            ast.parse(result.stdout, filename=name)
+        if name.endswith('.sh') and subprocess.run(
+                ['bash', '-n'], input=result.stdout, capture_output=True, timeout=10).returncode:
+            return None
+        return result.stdout
+    except (OSError, ValueError, SyntaxError, subprocess.SubprocessError):
+        return None
+
+
+def plan_source_migration(home, old_source, target_source, *, old_revision, upgrade=False):
     """Plan a conflict-safe source merge; never writes to the live instance."""
     home, old_source, target_source = map(Path, (home, old_source, target_source))
-    profile = identify_install(home)
+    managed = upgrade and old_revision not in LEGACY_COMMITS.values()
+    profile = identify_install(home, managed_revision=old_revision if managed else None)
     if old_revision != profile.commit:
-        raise MigrationError('Исторический источник не закреплён на ожидаемом commit.')
-    old_manifest = _source_manifest(old_source, legacy_version=profile.version)
+        raise MigrationError('Исходник не закреплён на ожидаемом Git commit.')
+    old_manifest = (verified_release_manifest(old_source, old_revision) if managed else
+                    _source_manifest(old_source, legacy_version=profile.version))
+    if old_manifest['version'] != profile.version:
+        raise MigrationError('Версия исходника не совпадает с версией установки.')
     target_manifest = _source_manifest(target_source)
+    if upgrade and nook_update.compare_release_versions(target_manifest['version'], profile.version) < 0:
+        raise MigrationError('Выбранная версия старше установленной. Обновление остановлено.')
     installed_manifest = _read_json(home / 'MANIFEST.json')
     if installed_manifest.get('sha256') != old_manifest['sha256']:
         raise MigrationError('Манифест установленной версии не совпадает с историческим источником.')
 
     old_names = {name for name in old_manifest['sha256'] if nook_update.managed(name)}
     new_names = {name for name in target_manifest['sha256'] if nook_update.managed(name)}
-    changes, preserve, conflicts = {}, [], []
+    changes, preserve, conflicts, merged = {}, [], [], []
     for name in sorted(old_names | new_names | {'MANIFEST.json'}):
         old_path = old_source / name
         new_path = target_source / name
@@ -223,6 +276,9 @@ def plan_source_migration(home, old_source, target_source, *, old_revision):
         new_data = nook_update.rendered(new_path.read_bytes(), home) if new_exists else None
         current = live.read_bytes() if live.is_file() and not live.is_symlink() else None
         if current == new_data and new_exists:
+            continue
+        if upgrade and name in nook_update.REQUIREMENTS and current != old_data:
+            conflicts.append(name)
             continue
         if old_exists and current == old_data:
             changes[name] = {
@@ -244,6 +300,13 @@ def plan_source_migration(home, old_source, target_source, *, old_revision):
             continue
         if not new_exists and current is None:
             continue
+        if upgrade and current is not None and old_exists and new_exists:
+            combined = merge_local_source(name, current, old_data, new_data)
+            if combined is not None:
+                changes[name] = {'before': current, 'after': combined,
+                                 'mode': new_path.stat().st_mode & 0o777}
+                merged.append(name)
+                continue
         conflicts.append(name)
     if conflicts:
         raise MigrationError('Сохранены локальные файлы; миграция остановлена из-за конфликтов: '
@@ -252,9 +315,12 @@ def plan_source_migration(home, old_source, target_source, *, old_revision):
     if baseline.exists():
         expected = {name: nook_update.digest(nook_update.rendered(
             (old_source / name).read_bytes(), home)) for name in old_names | {'MANIFEST.json'}}
-        if (profile.version != '0.1.1'
-                or _read_json(baseline) != {'schema': 1, 'revision': 'installed', 'files': expected}):
-            raise MigrationError('Эталон установщика не соответствует исходной версии Nook.')
+        recorded = _read_json(baseline)
+        allowed_revisions = {'installed', old_revision} if managed else {'installed'}
+        if ((not managed and profile.version != '0.1.1')
+                or recorded.get('schema') != 1 or recorded.get('revision') not in allowed_revisions
+                or recorded.get('files') != expected):
+            raise MigrationError('Эталон установщика не соответствует проверенному исходнику Nook.')
     dependencies = any(
         (old_source / name).read_bytes() != (target_source / name).read_bytes()
         for name in ('requirements.txt', 'requirements-voice.txt')
@@ -264,6 +330,7 @@ def plan_source_migration(home, old_source, target_source, *, old_revision):
         'source_version': profile.version,
         'source_commit': profile.commit,
         'updater': profile.updater,
+        'merged_local': merged,
         'target_version': target_manifest['version'],
         'changes': changes,
         'preserve_local': preserve,
@@ -350,7 +417,9 @@ def stage_source_tree(home, target_source, plan, stage, *, snapshot=None):
     home, target_source, stage = Path(home), Path(target_source), Path(stage)
     if stage.exists() or stage.is_symlink() or stage.parent.resolve() != home.parent.resolve():
         raise MigrationError('Staging-каталог должен быть новым соседом инстанса.')
-    if plan.get('source_commit') not in LEGACY_COMMITS.values():
+    revision = plan.get('source_commit', '')
+    if revision not in LEGACY_COMMITS.values() and not (
+            plan.get('updater') == 'managed' and re.fullmatch(r'[a-f0-9]{40}', revision)):
         raise MigrationError('План миграции не закреплён на поддерживаемом исходнике.')
     if plan.get('target_version') != _source_manifest(target_source)['version']:
         raise MigrationError('Целевой источник изменился после построения плана.')
@@ -377,7 +446,10 @@ def stage_source_tree(home, target_source, plan, stage, *, snapshot=None):
             nook_update.atomic(target, after, item['mode'])
         marker = _safe_target(stage, CUTOVER_MARKER)
         if marker.exists():
-            raise MigrationError('В staging уже существует файл плана миграции.')
+            previous = _read_json(marker)
+            if (plan.get('updater') != 'managed' or previous.get('schema') != 1
+                    or previous.get('hold_startup') or not re.fullmatch(r'[a-f0-9]{32}', previous.get('id', ''))):
+                raise MigrationError('В staging уже существует незавершённый план миграции.')
         metadata = marker.parent
         metadata.mkdir(parents=True, exist_ok=True)
         record = {
@@ -731,26 +803,20 @@ def recover_transaction(journal, *, stop_service, start_service):
 
 def migrate_transaction(home, old_source, target_source, *, old_revision, target_revision, backup,
                         stage, journal, stop_service, start_service, health_check,
-                        python=None):
-    """Build, switch, health-check, and recover a legacy install transactionally."""
+                        python=None, upgrade=False, before_stop=None):
+    """Build, switch, health-check, and recover the installation transactionally."""
     home, stage, backup, journal = map(Path, (home, stage, backup, journal))
-    profile = identify_install(home)
-    if not re.fullmatch(r'[a-f0-9]{40}', target_revision):
-        raise MigrationError('Целевая версия не закреплена за Git commit.')
-    provenance = Path(target_source).parent / 'MIGRATION_SOURCE.json'
-    try:
-        proof = json.loads(provenance.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        raise MigrationError('Целевой источник не прошёл проверку происхождения релиза.') from None
-    if (provenance.is_symlink() or proof.get('schema') != 1
-            or proof.get('version') != _source_manifest(target_source)['version']
-            or proof.get('revision') != target_revision
-            or proof.get('verified_by') != 'nook_update.fetch_release_source'):
-        raise MigrationError('Целевая версия не подтверждена механизмом подписи релизов Nook.')
+    progress = (lambda text: print(text, file=sys.stderr, flush=True)) if upgrade else (lambda _: None)
+    progress('Проверяю исходники, локальные изменения и место для копий…')
+    target_manifest = verified_release_manifest(target_source, target_revision)
     if journal.is_symlink() or journal.exists():
         raise MigrationError('Уже существует журнал миграции; сначала выполните восстановление.')
-    plan_source_migration(home, old_source, target_source, old_revision=old_revision)
+    plan = plan_source_migration(home, old_source, target_source, old_revision=old_revision, upgrade=upgrade)
     _check_legacy_queue(home)
+    if upgrade:
+        tree_bytes = sum(item.get('size', 0) for item in _inventory(home).values())
+        if shutil.disk_usage(home.parent).free < tree_bytes * 2 + 64 * 1024 * 1024:
+            raise MigrationError('Недостаточно места для двух проверенных копий установки.')
     if home.stat().st_dev != backup.parent.stat().st_dev:
         raise MigrationError('Резервная копия должна находиться на той же файловой системе.')
     if getattr(ctypes.CDLL(None), 'renameat2', None) is None:
@@ -762,20 +828,26 @@ def migrate_transaction(home, old_source, target_source, *, old_revision, target
     try:
         old_venv = home / '.venv'
         venv_inventory = _inventory(old_venv) if old_venv.exists() else {}
+        progress('Готовлю зависимости в отдельной среде. Бот пока работает…')
         build_staged_environment(home, build, target_source, python=python)
         _relocate_venv(build / '.venv', home / '.venv')
+        if before_stop:
+            progress('Жду, пока служба освободится…')
+            before_stop()
+        _check_legacy_queue(home)
         state = {
             'schema': 2, 'home': str(home), 'stage': str(stage), 'backup': str(backup),
-            'source_version': profile.version, 'source_commit': profile.commit,
-            'target_version': proof['version'], 'target_revision': target_revision,
+            'source_version': plan['source_version'], 'source_commit': old_revision,
+            'target_version': target_manifest['version'], 'target_revision': target_revision,
             'status': 'stopping',
         }
         _write_journal(journal, state)
         stop_service()
+        progress('Сохраняю и сверяю полную резервную копию…')
         _check_legacy_queue(home)
         if (_inventory(old_venv) if old_venv.exists() else {}) != venv_inventory:
             raise MigrationError('Зависимости изменились во время подготовки; повтори миграцию.')
-        plan = plan_source_migration(home, old_source, target_source, old_revision=old_revision)
+        plan = plan_source_migration(home, old_source, target_source, old_revision=old_revision, upgrade=upgrade)
         snapshot = create_snapshot(home, backup, min_free_bytes=64 * 1024 * 1024)
         record = stage_source_tree(home, target_source, plan, stage, snapshot=backup)
         record['hold_startup'] = True
@@ -787,8 +859,15 @@ def migrate_transaction(home, old_source, target_source, *, old_revision, target
             (Path(target_source) / name).read_bytes(), home)) for name in managed | {'MANIFEST.json'}}
         nook_update.json_write(stage / nook_update.STATE,
                                {'schema': 1, 'revision': target_revision, 'files': installed_files})
+        changed = set(plan['changes'])
+        if upgrade:
+            settings = nook_update.update_settings(home)
+            if settings['channel'] is None:
+                settings['channel'] = nook_update.channel_for_version(plan['target_version'])
+                nook_update.json_write(stage / nook_update.UPDATE_SETTINGS, settings)
+                changed.add(nook_update.UPDATE_SETTINGS)
         if (_inventory_digest(_inventory(home)) != snapshot['sha256']
-                or not _matches_snapshot_excluding_stage_changes(backup, stage, plan['changes'])):
+                or not _matches_snapshot_excluding_stage_changes(backup, stage, changed)):
             raise MigrationError('Данные изменились после остановки службы; повтори миграцию.')
         _sync_trees(home.parent)
         state.update(status='ready', target_tree_id=record['id'], backup_sha256=snapshot['sha256'])
@@ -799,12 +878,13 @@ def migrate_transaction(home, old_source, target_source, *, old_revision, target
         _write_journal(journal, state)
         state['status'] = 'starting'
         _write_journal(journal, state)
+        progress(f"Запускаю Nook {plan['target_version']} и проверяю службу…")
         start_service()
         state['status'] = 'health_check'
         _write_journal(journal, state)
         if not health_check(home, plan['target_version']):
             raise MigrationError('Новая версия не прошла проверку запуска; выполняется откат.')
-        state['status'] = 'complete'
+        state.update(status='complete', merged_local=plan['merged_local'])
         _write_journal(journal, state)
         _clear_startup_hold(home, record['id'])
         return state
@@ -854,6 +934,32 @@ def _service_action(unit, action):
         raise MigrationError('Не удалось ' + verb + ' исходную systemd-службу.')
 
 
+def _wait_for_idle(unit, *, timeout=60):
+    deadline = time.monotonic() + timeout
+    quiet_pid = None
+    while time.monotonic() < deadline:
+        try:
+            result = subprocess.run(['systemctl', '--user', 'show', unit,
+                                     '--property=MainPID', '--value'],
+                                    capture_output=True, text=True, timeout=10, check=True)
+            pid = int(result.stdout.strip())
+            if pid <= 0:
+                raise ValueError
+            # A quiet sample followed by another quiet sample avoids stopping
+            # a legacy process between consecutive agent tool launches.
+            children = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+            if children:
+                quiet_pid = None
+            elif quiet_pid == pid:
+                return
+            else:
+                quiet_pid = pid
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise MigrationError('Не удалось проверить, свободна ли служба Nook.') from None
+        time.sleep(2)
+    raise MigrationError('Nook ещё выполняет задачи. Служба не остановлена; повтори после завершения.')
+
+
 def _wait_healthy(home, unit, revision, *, timeout=120, stable=20):
     health_path = nook_update.workspace(home) / 'health.json'
     deadline, good_since, last_pid = time.monotonic() + timeout, None, None
@@ -884,13 +990,13 @@ def _wait_healthy(home, unit, revision, *, timeout=120, stable=20):
     return False
 
 
-def _find_release(version, home):
-    if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?', version):
+def _find_release(version, home, *, exact=False):
+    if not isinstance(version, str) or not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?', version):
         raise MigrationError('Целевая версия должна быть точной SemVer без префикса v.')
     try:
         releases = nook_update.installable_releases(nook_update.list_releases())
         settings = nook_update.update_settings(home)
-        if settings['channel'] is not None:
+        if not exact and settings['channel'] is not None:
             return nook_update.select_release(releases, settings['channel'], version)
         for release in releases:
             if release['version'] == version:
@@ -913,8 +1019,8 @@ def _migration_lock(journal):
 
 
 def cli(argv=None):
-    parser = argparse.ArgumentParser(description='Переходный обновлятор Nook 0.1.0/0.1.1')
-    parser.add_argument('action', choices=('migrate', 'recover'))
+    parser = argparse.ArgumentParser(description='Обновление Nook с полной копией и откатом')
+    parser.add_argument('action', choices=('migrate', 'upgrade', 'recover'))
     parser.add_argument('--home', required=True, type=Path)
     parser.add_argument('--target-version')
     args = parser.parse_args(argv)
@@ -922,7 +1028,7 @@ def cli(argv=None):
     if home.is_symlink() or not home.is_dir():
         parser.error('Укажи обычный каталог установленного Nook.')
     home = home.resolve()
-    if args.action == 'migrate' and not args.target_version:
+    if args.action != 'recover' and not args.target_version:
         parser.error('Для миграции укажи --target-version из опубликованных релизов.')
     os.umask(0o077)
     journal = _journal_path(home)
@@ -934,47 +1040,83 @@ def cli(argv=None):
 
 
 def _run_cli(args, home, journal):
-    unit = _user_service(home, require_active=args.action != 'recover')
+    upgrade = args.action == 'upgrade'
+    if journal.is_symlink():
+        raise MigrationError('Небезопасная ссылка вместо журнала миграции.')
+    previous = _read_json(journal) if journal.exists() else {}
+    if previous and previous.get('home') != str(home):
+        raise MigrationError('Журнал принадлежит другой установке.')
+    pending = previous and previous.get('status') not in ('complete', 'rolled_back')
+    unit = _user_service(home, require_active=args.action != 'recover' and not (upgrade and pending))
     stop = lambda: _service_action(unit, 'stop')
     start = lambda: _service_action(unit, 'start')
     if args.action == 'recover':
         print(recover_transaction(journal, stop_service=stop, start_service=start))
         return 0
-    if journal.is_symlink():
-        raise MigrationError('Небезопасная ссылка вместо журнала миграции.')
-    if journal.exists():
-        previous = _read_json(journal)
-        if previous.get('status') != 'rolled_back':
+    if pending and upgrade:
+        status = recover_transaction(journal, stop_service=stop, start_service=start)
+        print(json.dumps({'status': status, 'journal': str(journal),
+                          'backup': previous.get('backup')}, ensure_ascii=False))
+        return 1
+    current_version = _read_json(home / 'MANIFEST.json').get('version')
+    if upgrade and current_version == args.target_version:
+        print(json.dumps({'status': 'up_to_date', 'version': current_version}, ensure_ascii=False))
+        return 0
+    if previous:
+        allowed = ('complete', 'rolled_back') if upgrade else ('rolled_back',)
+        if previous.get('status') not in allowed:
             raise MigrationError('Уже существует журнал миграции; проверь его или выполни recover.')
+        if previous['status'] == 'complete':
+            _clear_startup_hold(home, previous['target_tree_id'])
         archived = journal.with_name(journal.stem + '-' + uuid.uuid4().hex + journal.suffix)
         journal.rename(archived)
         nook_update.sync_directory(journal.parent)
-    profile = identify_install(home)
-    release = _find_release(args.target_version, home)
+    historical = current_version in LEGACY_COMMITS
+    if historical or not upgrade:
+        profile = identify_install(home)
+    release = _find_release(args.target_version, home, exact=upgrade)
     ident = uuid.uuid4().hex
     work = home.parent / ('.' + home.name + '.migration-' + ident)
     stage = home.parent / ('.' + home.name + '.stage-' + ident)
     work.mkdir(mode=0o700)
     try:
-        old_source = fetch_legacy_source(profile, work / 'legacy-source')
+        if upgrade:
+            print('Проверяю происхождение установленной и целевой версий…', file=sys.stderr, flush=True)
+        if historical:
+            old_source = fetch_legacy_source(profile, work / 'legacy-source')
+            revision = profile.commit
+        else:
+            installed = _find_release(current_version, home, exact=True)
+            old_source, revision = fetch_target_release(installed, work / 'installed-release')
         target_source, target_revision = fetch_target_release(release, work / 'target-release')
-        # The original v0.1.1 updater uses this same lock. An already
-        # queued request remains visible and blocks cutover.
-        legacy_lock = nook_update.lock(home) if profile.version == '0.1.1' else nullcontext()
-        with legacy_lock:
+        # Original v0.1.1 and managed releases use this updater lock.
+        lock = nullcontext() if current_version == '0.1.0' else nook_update.lock(home)
+        with lock:
             state = migrate_transaction(home, old_source, target_source,
-                old_revision=profile.commit, target_revision=target_revision,
+                old_revision=revision, target_revision=target_revision,
                 backup=work / 'complete-backup', stage=stage,
                 journal=journal, stop_service=stop, start_service=start,
-                health_check=lambda root, _version: _wait_healthy(root, unit, target_revision))
-        print(json.dumps({'status': state['status'], 'from': profile.version,
-            'to': state['target_version'], 'backup': str(work / 'complete-backup')}, ensure_ascii=False))
+                health_check=lambda root, _version: _wait_healthy(root, unit, target_revision),
+                upgrade=upgrade, before_stop=(lambda: _wait_for_idle(unit)) if upgrade else None)
+        print(json.dumps({'status': state['status'], 'from': current_version,
+            'to': state['target_version'], 'backup': str(work / 'complete-backup'),
+            'merged_local': state['merged_local']}, ensure_ascii=False))
         return 0
     except BaseException:
-        if not journal.exists():
+        if journal.exists():
+            status = _read_json(journal).get('status')
+            print(json.dumps({'status': status, 'journal': str(journal),
+                              'backup': str(work / 'complete-backup')}, ensure_ascii=False), file=sys.stderr)
+        else:
             shutil.rmtree(work, ignore_errors=True)
         raise
 
 
+def _interrupted(signum, _frame):
+    raise MigrationError(f'Обновление прервано сигналом {signum}.')
+
+
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, _interrupted)
+    signal.signal(signal.SIGHUP, _interrupted)
     raise SystemExit(cli())

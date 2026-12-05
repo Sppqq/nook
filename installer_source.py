@@ -71,10 +71,23 @@ def install_from_source(argv, *, channel=None, version=None, yes=False, dev=Fals
         raise SystemExit(str(error)) from None
 
 
-def migrate_from_release(home, version=None, *, channel=None):
+def find_upgrade_home(home):
+    if home is not None:
+        return home
+    candidates = [Path.cwd(), Path.home() / 'nook', Path.home() / 'domovoy']
+    found = {path.resolve() for path in candidates if not path.is_symlink()
+             and (path / 'MANIFEST.json').is_file() and (path / 'config.json').is_file()}
+    if len(found) != 1:
+        raise ValueError('Не удалось однозначно определить установку. Укажи --home /путь/к/Nook.')
+    return str(found.pop())
+
+
+def migrate_from_release(home, version=None, *, channel=None, upgrade=False):
     from nook_update import UpdateError, fetch_release_source, list_releases
 
     try:
+        if upgrade:
+            home = find_upgrade_home(home)
         release = published(list_releases(), choose_channel(channel, version), version)
         version = release['version']
         with tempfile.TemporaryDirectory(prefix='nook-migrate-') as stage:
@@ -82,22 +95,26 @@ def migrate_from_release(home, version=None, *, channel=None):
             supervisor = source / 'legacy_migration.py'
             if not supervisor.is_file():
                 raise ValueError('В этом релизе нет переходного обновлятора Nook.')
-            return subprocess.run([sys.executable, str(supervisor), 'migrate',
+            action = 'upgrade' if upgrade else 'migrate'
+            if upgrade and 'UPGRADE_PROTOCOL = 1' not in supervisor.read_text(encoding='utf-8').splitlines():
+                raise ValueError('Этот релиз не поддерживает единое обновление.')
+            return subprocess.run([sys.executable, str(supervisor), action,
                                    '--home', home, '--target-version', version]).returncode
     except (OSError, EOFError, ValueError, UpdateError) as error:
         raise SystemExit(str(error)) from None
 
 
 def main():
-    if sys.argv[1:2] == ['--migrate']:
-        parser = argparse.ArgumentParser(prog='bootstrap.sh --migrate', allow_abbrev=False)
-        parser.add_argument('--home', required=True)
+    if sys.argv[1:2] in (['--migrate'], ['--upgrade']):
+        upgrade = sys.argv[1] == '--upgrade'
+        parser = argparse.ArgumentParser(prog='bootstrap.sh ' + sys.argv[1], allow_abbrev=False)
+        parser.add_argument('--home', required=not upgrade)
         target = parser.add_mutually_exclusive_group(required=True)
         target.add_argument('--version')
         target.add_argument('--channel', choices=CHANNELS)
         parser.add_argument('--yes', action='store_true', required=True)
         args = parser.parse_args(sys.argv[2:])
-        sys.exit(migrate_from_release(args.home, args.version, channel=args.channel))
+        sys.exit(migrate_from_release(args.home, args.version, channel=args.channel, upgrade=upgrade))
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument('--channel', choices=CHANNELS)
     parser.add_argument('--version')

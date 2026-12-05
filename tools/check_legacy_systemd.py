@@ -373,6 +373,8 @@ def check(base, version, mode, artifact):
             stop_service=stop_service,
             start_service=lambda: migration._service_action(unit, 'start'),
             health_check=check_health,
+            upgrade=mode in ('v010', 'upgrade', 'rollback'),
+            before_stop=(lambda: migration._wait_for_idle(unit, timeout=15)) if mode == 'upgrade' else None,
         )
         if mode == 'offline':
             with (patch.dict(os.environ, {'PIP_NO_INDEX': '1'}),

@@ -58,6 +58,28 @@ class ReleaseDeliveryTests(unittest.TestCase):
                     installer.migrate_from_release('/legacy home', version)
                 run.assert_not_called()
 
+    def test_upgrade_detects_install_and_runs_only_signed_supervisor(self):
+        version = '0.1.2-nightly.20261205'
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            home = root / 'domovoy'
+            home.mkdir()
+            for filename in ('config.json', 'MANIFEST.json'):
+                (home / filename).touch()
+            source = root / 'verified'
+            source.mkdir()
+            (source / 'legacy_migration.py').write_text('UPGRADE_PROTOCOL = 1\n')
+            with (patch.object(installer.Path, 'home', return_value=root),
+                  patch.object(installer.Path, 'cwd', return_value=root),
+                  patch('nook_update.list_releases', return_value=[release(version)]),
+                  patch('nook_update.fetch_release_source', return_value=(source, 'a' * 40)),
+                  patch.object(installer.subprocess, 'run') as run):
+                run.return_value.returncode = 0
+                self.assertEqual(installer.migrate_from_release(None, version, upgrade=True), 0)
+                self.assertEqual(run.call_args.args[0][1:],
+                                 [str(source / 'legacy_migration.py'), 'upgrade', '--home',
+                                  str(home), '--target-version', version])
+
     def test_migration_channel_resolves_latest_eligible_signed_version(self):
         with tempfile.TemporaryDirectory() as name:
             source = Path(name)
