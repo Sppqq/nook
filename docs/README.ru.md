@@ -84,7 +84,7 @@ Telegram и расширяемость есть и у обоих проекто�
 (
   f=$(mktemp "$HOME/.nook-upgrade.XXXXXXXX") || exit 1
   if curl -fsSL --retry 3 https://raw.githubusercontent.com/Sppqq/nook/main/bootstrap.sh -o "$f" &&
-    systemd-run --user --collect --on-active=5s --unit=nook-upgrade --working-directory="$HOME" \
+    systemd-run --user --collect --on-active=5s --timer-property=AccuracySec=1s --unit=nook-upgrade --working-directory="$HOME" \
       /usr/bin/bash -c 'trap '\''rm -f -- "$1"'\'' EXIT; bash "$@"' nook-upgrade "$f" \
       --upgrade --home "$PWD" --version 0.1.2-nightly.20261205 --yes
   then
