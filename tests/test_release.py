@@ -38,7 +38,7 @@ class ReleaseTests(unittest.TestCase):
         data = json.loads(release.build_sbom(ROOT, '0.1.1'))
         self.assertEqual(data['spdxVersion'], 'SPDX-2.3')
         packages = {item['name']: item['versionInfo'] for item in data['packages']}
-        self.assertEqual(packages['aiogram'], '3.31.0')
+        self.assertEqual(packages['aiogram'], '3.34.0')
         self.assertEqual(packages['faster-whisper'], '1.2.1')
         self.assertIn('does not include transitive dependencies', data['comment'])
 
