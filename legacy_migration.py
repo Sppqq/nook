@@ -304,7 +304,7 @@ def plan_source_migration(home, old_source, target_source, *, old_revision, upgr
             combined = merge_local_source(name, current, old_data, new_data)
             if combined is not None:
                 changes[name] = {'before': current, 'after': combined,
-                                 'mode': new_path.stat().st_mode & 0o777}
+                                 'mode': live.stat().st_mode & 0o777}
                 merged.append(name)
                 continue
         conflicts.append(name)

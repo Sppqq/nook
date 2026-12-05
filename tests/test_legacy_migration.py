@@ -214,6 +214,7 @@ class LegacyMigrationPlannerTests(unittest.TestCase):
         self._managed_source()
         local = self.home / 'bot.py'
         local.write_text('TITLE = "old"\n\n\nFEATURE = "custom"\n')
+        local.chmod(0o600)
         backup = self.root / 'backup'
         with patch.object(migration, 'build_staged_environment',
                           side_effect=lambda home, build, *args, **kwargs: (build / '.venv/bin').mkdir(parents=True)):
@@ -223,6 +224,7 @@ class LegacyMigrationPlannerTests(unittest.TestCase):
                 stop_service=lambda: None, start_service=lambda: None,
                 health_check=lambda home, version: True, upgrade=True)
         self.assertEqual(result['merged_local'], ['bot.py'])
+        self.assertEqual(local.stat().st_mode & 0o777, 0o600)
         self.assertEqual(local.read_text(), 'TITLE = "new"\n\n\nFEATURE = "custom"\n')
         self.assertEqual((backup / 'bot.py').read_text(), 'TITLE = "old"\n\n\nFEATURE = "custom"\n')
         self.assertEqual((self.home / 'mods/custom.py').read_text(), 'LOCAL = True\n')
