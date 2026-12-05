@@ -2,7 +2,9 @@
 
 ## 0.1.2-nightly.20261205 — candidate
 
-- Show which Codex operation is in progress, such as reading files, searching, checking logs, or running tests. Show plan counts and short public updates when the CLI supplies them.
+- Stream interactive Codex replies into Telegram drafts with a Thinking block, task stages, public progress updates, and optional completed summaries from Codex App Server.
+- Stop generation from the Telegram draft, preserve partial replies, and recover interrupted output after a restart. Fall back to plain drafts or an edited message when rich drafts are unavailable.
+- Use the selected Codex pool account for streamed requests, with quota checks and safe failover before possible side effects.
 - Give queued Telegram requests a clearer receipt with a button to stop the current task. The receipt clears when the queued request starts.
 
 ## 0.1.2-nightly.20261126 — candidate

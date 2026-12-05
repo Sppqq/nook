@@ -3,6 +3,7 @@
   "owner_id": null,
   "pair_code": "GENERATED_BY_INSTALLER",
   "notify_mode": "quiet",
+  "native_streaming": true,
   "patrol_time": "12:00",
   "status_board_enabled": false
 }

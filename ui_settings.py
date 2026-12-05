@@ -70,6 +70,9 @@ def apply_action(state, action):
     if len(parts) == 3 and parts[:2] == ['custom', 'language'] and parts[2] in ('ru', 'en'):
         state['ui_language'] = parts[2]
         return 'home'
+    if len(parts) == 3 and parts[:2] == ['custom', 'stream'] and parts[2] in ('detailed', 'brief', 'off'):
+        state['reasoning_display'] = parts[2]
+        return 'stream'
     if len(parts) == 4 and parts[:2] == ['custom', 'toggle']:
         section, key = parts[2:]
         if key not in {item[0] for item in GROUPS.get(section, ())}:
@@ -102,7 +105,8 @@ def settings_view(state, button, keyboard, section='home'):
 
     nav = [(button(t('Под ответами', 'Under replies'), 'settings_answers', 'say'),
             button(t('Главное меню', 'Main menu'), 'settings_menu', 'home')),
-           (button(t('Оформление', 'Appearance'), 'settings_look', 'spark'),)]
+           (button(t('Оформление', 'Appearance'), 'settings_look', 'spark'),
+            button(t('Рассуждения', 'Reasoning'), 'settings_stream', 'busy'))]
     if section == 'home':
         text = t(
             '{{e:more}} **Настройки интерфейса**\n\nВыбирай, какие кнопки показывать. '
@@ -119,6 +123,16 @@ def settings_view(state, button, keyboard, section='home'):
              button(t('Стандарт', 'Default'), 'custom:preset:default', 'refresh'),
              button(t('Всё', 'All'), 'custom:preset:all', 'plus')),
         ]
+    elif section == 'stream':
+        text = t('**Рассуждения**\n\nПодробно — шаги и готовые резюме Codex. '
+                 'Кратко — текущий этап и последнее публичное обновление. Выкл — только секундомер.',
+                 '**Reasoning**\n\nDetailed shows steps and completed Codex summaries. '
+                 'Brief shows the current step and the latest public update. Off shows only the timer.')
+        selected = state.get('reasoning_display', 'brief')
+        options = [('detailed', 'Подробно', 'Detailed'), ('brief', 'Кратко', 'Brief'), ('off', 'Выкл', 'Off')]
+        rows = [(button(t(ru, en), 'custom:stream:' + mode, 'ok' if selected == mode else None),)
+                for mode, ru, en in options]
+        rows.append((button(t('Назад к настройкам', 'Back to settings'), 'settings', 'back'),))
     else:
         titles = {'answers': t('Кнопки под ответами', 'Buttons under replies'),
                   'menu': t('Кнопки главного меню', 'Main menu buttons'),

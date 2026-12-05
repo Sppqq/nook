@@ -21,10 +21,10 @@ STRATEGIES = {
 SHARED = ("config.toml", "sessions", "archived_sessions", "thread-writer-locks",
           "session_index.jsonl", "plugins", "skills", "rules", "installation_id", "memories")
 QUOTA_ERROR = re.compile(
-    r"\busage[_ -]limit(?:[_ -]reached)?\b|\bhit your limit\b|\bquota (?:exceeded|exhausted)\b|\binsufficient_quota\b",
+    r"\busage[_ -]?limit(?:[_ -]?(?:reached|exceeded))?\b|\bhit your limit\b|\bquota (?:exceeded|exhausted)\b|\binsufficient_quota\b",
     re.I,
 )
-AUTH_ERROR = re.compile(r"\b401\b|\brefresh[_ -]?token\b|слетела авторизация Codex", re.I)
+AUTH_ERROR = re.compile(r"\b401\b|\brefresh[_ -]?token\b|слетела авторизация Codex|Codex authorization expired", re.I)
 REFRESH = 60
 MAX_PARALLEL_CHECKS = 4
 
