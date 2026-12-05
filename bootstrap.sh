@@ -4,11 +4,18 @@ if [[ "$(uname -s)" != Linux || "$EUID" == 0 ]]; then
     printf '%s\n' 'Нужен Linux и обычный пользователь с sudo, не root.'
     exit 1
 fi
-if ! ( : </dev/tty ) 2>/dev/null; then
+input=/dev/tty
+if [[ "${1:-}" == --upgrade ]]; then
+    input=/dev/null
+elif ! ( : </dev/tty ) 2>/dev/null; then
     printf '%s\n' 'Открой интерактивный SSH-терминал для установки.'
     exit 1
 fi
 if ! command -v python3 >/dev/null; then
+    if [[ "$input" == /dev/null ]]; then
+        printf '%s\n' 'Для обновления нужен уже установленный Python 3.11+ с venv.'
+        exit 1
+    fi
     sudo -v </dev/tty
     sudo -n apt-get update </dev/tty
     sudo -n apt-get install -y python3 ca-certificates </dev/tty
@@ -46,4 +53,4 @@ for name, (blob, checksum) in files.items():
         raise SystemExit('Контрольная сумма загрузчика не совпала.')
     (stage / name).write_bytes(data)
 PY_SOURCE
-python3 "$nook_stage/installer_source.py" "$@" </dev/tty
+python3 "$nook_stage/installer_source.py" "$@" <"$input"

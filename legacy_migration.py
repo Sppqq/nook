@@ -901,7 +901,7 @@ def migrate_transaction(home, old_source, target_source, *, old_revision, target
         shutil.rmtree(build, ignore_errors=True)
 
 
-def _user_service(home, *, require_active=True):
+def _user_service(home, *, require_active=True, verify_entrypoint=False):
     try:
         listed = subprocess.run(['systemctl', '--user', 'list-units', '--all',
             '--type=service', '--no-legend', '--plain'], capture_output=True,
@@ -911,13 +911,19 @@ def _user_service(home, *, require_active=True):
         candidates = [line.split()[0] for line in listed.stdout.splitlines()
                       if line.split() and line.split()[0].endswith('.service')]
         matches = []
+        home = Path(home).resolve()
+        python = home / '.venv/bin/python'
+        entrypoint = f'path={python} ; argv[]={python} {home / "bot.py"} ;'
         for unit in list(dict.fromkeys(['nook.service', *candidates]))[:500]:
             result = subprocess.run(['systemctl', '--user', 'show', unit,
-                '--property=WorkingDirectory,ActiveState'], capture_output=True,
+                '--property=WorkingDirectory,ActiveState,ExecStart'], capture_output=True,
                 text=True, timeout=15)
             fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-            if result.returncode == 0 and fields.get('WorkingDirectory') == str(Path(home).resolve()):
-                matches.append((unit, fields.get('ActiveState')))
+            if result.returncode or fields.get('WorkingDirectory') != str(home):
+                continue
+            if verify_entrypoint and entrypoint not in fields.get('ExecStart', ''):
+                continue
+            matches.append((unit, fields.get('ActiveState')))
         if len(matches) != 1 or require_active and matches[0][1] != 'active':
             raise ValueError
         return matches[0][0]
@@ -1047,7 +1053,8 @@ def _run_cli(args, home, journal):
     if previous and previous.get('home') != str(home):
         raise MigrationError('Журнал принадлежит другой установке.')
     pending = previous and previous.get('status') not in ('complete', 'rolled_back')
-    unit = _user_service(home, require_active=args.action != 'recover' and not (upgrade and pending))
+    unit = _user_service(home, require_active=args.action != 'recover' and not (upgrade and pending),
+                         verify_entrypoint=upgrade)
     stop = lambda: _service_action(unit, 'stop')
     start = lambda: _service_action(unit, 'start')
     if args.action == 'recover':

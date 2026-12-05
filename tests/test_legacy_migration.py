@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -66,6 +67,22 @@ class LegacyMigrationPlannerTests(unittest.TestCase):
         if not legacy:
             manifest['update_api'] = 1
         (root / 'MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
+
+    def test_upgrade_selects_bot_service_even_if_worker_shares_working_directory(self):
+        def systemctl(args, **kwargs):
+            if 'list-units' in args:
+                return subprocess.CompletedProcess(args, 0, 'nook.service active\nnook-upgrade.service active\n')
+            unit = args[3]
+            python = self.home / '.venv/bin/python'
+            command = (f'path={python} ; argv[]={python} {self.home / "bot.py"} ;'
+                       if unit == 'nook.service' else 'path=/bin/bash ; argv[]=/bin/bash bootstrap.sh ;')
+            return subprocess.CompletedProcess(
+                args, 0, f'WorkingDirectory={self.home}\nActiveState=active\nExecStart={{ {command} }}\n')
+
+        with patch.object(migration.subprocess, 'run', side_effect=systemctl):
+            self.assertEqual(migration._user_service(self.home, verify_entrypoint=True), 'nook.service')
+            with self.assertRaises(migration.MigrationError):
+                migration._user_service(self.home)
 
     def test_identifies_both_historical_update_paths(self):
         self.assertEqual(migration.identify_install(self.home).updater, 'one-shot')
