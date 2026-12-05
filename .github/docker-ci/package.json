@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@docker/sandboxes": "0.54.0"
+  },
+  "name": "nook-docker-ci",
+  "private": true
+}

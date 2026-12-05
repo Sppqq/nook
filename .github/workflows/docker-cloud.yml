@@ -1,0 +1,33 @@
+name: Docker Cloud Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nook-docker-cloud-tests
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.repository == 'Sppqq/nook' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: docker-cloud
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: .github/docker-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run Nook tests in Docker Cloud
+        env:
+          DOCKER_ID: ${{ vars.DOCKER_ID }}
+          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+          NOOK_TEST_SHA: ${{ github.sha }}
+          NOOK_SANDBOX_NAME: nook-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: node run.mjs
